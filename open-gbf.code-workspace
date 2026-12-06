@@ -10,6 +10,7 @@
     }
   ],
   "settings": {
+    "git.repositoryScanMaxDepth": 2,
     "files.exclude": {
       "repositories": true
     },
