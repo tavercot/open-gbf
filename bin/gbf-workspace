@@ -1,0 +1,543 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+
+MANIFEST_NAME = "workspace.toml"
+BRANCH_PATTERN = re.compile(r"^(fix|feature)/[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+@dataclass(frozen=True)
+class Repo:
+    name: str
+    url: str
+    branch: str
+    category: str
+    description: str
+
+
+@dataclass(frozen=True)
+class Workspace:
+    root: Path
+    repo_root: Path
+    repositories: list[Repo]
+
+
+def find_workspace_root() -> Path:
+    for candidate in [Path.cwd(), *Path.cwd().parents]:
+        if (candidate / MANIFEST_NAME).is_file():
+            return candidate
+
+    script_root = Path(__file__).resolve().parents[1]
+    if (script_root / MANIFEST_NAME).is_file():
+        return script_root
+
+    raise SystemExit(f"could not find {MANIFEST_NAME}")
+
+
+def load_workspace() -> Workspace:
+    root = find_workspace_root()
+    with (root / MANIFEST_NAME).open("rb") as handle:
+        manifest = tomllib.load(handle)
+
+    default_branch = manifest.get("default_branch", "main")
+    repo_root = (root / manifest.get("root", "repositories")).resolve()
+    if repo_root == root or not repo_root.is_relative_to(root):
+        raise SystemExit("checkout root must be a directory inside the workspace")
+    repositories = []
+    names = set()
+
+    for item in manifest.get("repositories", []):
+        name = item["name"]
+        if not name or Path(name).name != name or name in {".", ".."}:
+            raise SystemExit(f"invalid repository name: {name}")
+        if name.casefold() in names:
+            raise SystemExit(f"duplicate repository in manifest: {name}")
+        names.add(name.casefold())
+        repositories.append(
+            Repo(
+                name=name,
+                url=item["url"],
+                branch=item.get("branch", default_branch),
+                category=item.get("category", "uncategorized"),
+                description=item.get("description", ""),
+            )
+        )
+
+    return Workspace(root=root, repo_root=repo_root, repositories=repositories)
+
+
+def repo_path(workspace: Workspace, repo: Repo) -> Path:
+    path = workspace.repo_root / repo.name
+    if path.resolve().parent != workspace.repo_root or path.is_symlink():
+        raise SystemExit(f"checkout path must be a direct child of the checkout root: {path}")
+    return path
+
+
+def git(path: Path, *args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(
+        ["git", "-C", str(path), *args],
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if check and result.returncode != 0:
+        message = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(message or f"git {' '.join(args)} failed")
+    return result
+
+
+def run(command: list[str], cwd: Path | None = None) -> int:
+    return subprocess.run(command, cwd=cwd, check=False).returncode
+
+
+def is_git_worktree(path: Path) -> bool:
+    result = git(path, "rev-parse", "--show-toplevel")
+    return result.returncode == 0 and Path(result.stdout.strip()).resolve() == path.resolve()
+
+
+
+def current_branch(path: Path) -> str:
+    result = git(path, "branch", "--show-current")
+    branch = result.stdout.strip()
+    return branch or "DETACHED"
+
+
+def is_dirty(path: Path) -> bool:
+    return bool(git(path, "status", "--porcelain").stdout.strip())
+
+
+def ref_exists(path: Path, ref: str) -> bool:
+    result = git(path, "show-ref", "--verify", "--quiet", ref)
+    return result.returncode == 0
+
+
+def remote_url(path: Path) -> str:
+    result = git(path, "remote", "get-url", "origin")
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def upstream_or_origin(path: Path, branch: str) -> str | None:
+    upstream = git(path, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+    if upstream.returncode == 0:
+        return upstream.stdout.strip()
+
+    origin_ref = f"refs/remotes/origin/{branch}"
+    if ref_exists(path, origin_ref):
+        return f"origin/{branch}"
+
+    return None
+
+
+def ahead_behind(path: Path, branch: str) -> tuple[int, int] | None:
+    comparison = upstream_or_origin(path, branch)
+    if comparison is None:
+        return None
+
+    result = git(path, "rev-list", "--left-right", "--count", f"HEAD...{comparison}")
+    if result.returncode != 0:
+        return None
+
+    ahead, behind = result.stdout.strip().split()
+    return int(ahead), int(behind)
+
+
+def remote_state(path: Path, branch: str) -> str:
+    counts = ahead_behind(path, branch)
+    if counts is None:
+        return "no-upstream"
+
+    ahead, behind = counts
+    if ahead == 0 and behind == 0:
+        return "up-to-date"
+    parts = []
+    if ahead:
+        parts.append(f"ahead {ahead}")
+    if behind:
+        parts.append(f"behind {behind}")
+    return ", ".join(parts)
+
+
+def table(rows: list[list[str]]) -> None:
+    if not rows:
+        return
+
+    widths = [max(len(row[index]) for row in rows) for index in range(len(rows[0]))]
+    for row in rows:
+        print("  ".join(value.ljust(widths[index]) for index, value in enumerate(row)).rstrip())
+
+
+def select_repos(
+    workspace: Workspace,
+    selectors: list[str] | None = None,
+    categories: list[str] | None = None,
+) -> list[Repo]:
+    selected = workspace.repositories
+
+    if categories:
+        known_categories = {repo.category for repo in workspace.repositories}
+        unknown = sorted(set(categories) - known_categories)
+        if unknown:
+            valid = ", ".join(sorted(known_categories))
+            raise SystemExit(f"unknown category {', '.join(unknown)}; valid categories: {valid}")
+        selected = [repo for repo in selected if repo.category in categories]
+
+    if selectors:
+        by_name = {repo.name: repo for repo in selected}
+        unknown = [name for name in selectors if name not in by_name]
+        if unknown:
+            raise SystemExit(f"unknown repository: {', '.join(unknown)}")
+        selected = [by_name[name] for name in selectors]
+
+    return selected
+
+
+def status_record(workspace: Workspace, repo: Repo) -> dict[str, str]:
+    path = repo_path(workspace, repo)
+    relative_path = str(path.relative_to(workspace.root))
+
+    if not path.exists():
+        return {
+            "repo": repo.name,
+            "category": repo.category,
+            "branch": repo.branch,
+            "state": "missing",
+            "remote": "-",
+            "path": relative_path,
+        }
+
+    if not is_git_worktree(path):
+        return {
+            "repo": repo.name,
+            "category": repo.category,
+            "branch": repo.branch,
+            "state": "not-git",
+            "remote": "-",
+            "path": relative_path,
+        }
+
+    branch = current_branch(path)
+    return {
+        "repo": repo.name,
+        "category": repo.category,
+        "branch": branch,
+        "state": "dirty" if is_dirty(path) else "clean",
+        "remote": remote_state(path, branch),
+        "path": relative_path,
+    }
+
+
+def status_for(workspace: Workspace, repo: Repo) -> list[str]:
+    record = status_record(workspace, repo)
+    return [
+        record["repo"],
+        record["category"],
+        record["branch"],
+        record["state"],
+        record["remote"],
+        record["path"],
+    ]
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    workspace = load_workspace()
+    repos = select_repos(workspace, args.repositories, args.category)
+
+    if args.json:
+        payload = [
+            {
+                "repo": repo.name,
+                "category": repo.category,
+                "branch": repo.branch,
+                "url": repo.url,
+                "description": repo.description,
+                "path": str(repo_path(workspace, repo).relative_to(workspace.root)),
+            }
+            for repo in repos
+        ]
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    rows = [["repo", "category", "branch", "path", "description"]]
+    for repo in repos:
+        rows.append(
+            [
+                repo.name,
+                repo.category,
+                repo.branch,
+                str(repo_path(workspace, repo).relative_to(workspace.root)),
+                repo.description,
+            ]
+        )
+    table(rows)
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    workspace = load_workspace()
+    repos = select_repos(workspace, args.repositories, args.category)
+
+    if args.json:
+        print(json.dumps([status_record(workspace, repo) for repo in repos], indent=2))
+        return 0
+
+    rows = [["repo", "category", "branch", "state", "remote", "path"]]
+    for repo in repos:
+        rows.append(status_for(workspace, repo))
+    table(rows)
+    return 0
+
+
+def checkout_branch(path: Path, branch: str) -> None:
+    if current_branch(path) == branch:
+        return
+
+    if ref_exists(path, f"refs/heads/{branch}"):
+        git(path, "checkout", branch, check=True)
+        return
+
+    if ref_exists(path, f"refs/remotes/origin/{branch}"):
+        git(path, "checkout", "-b", branch, "--track", f"origin/{branch}", check=True)
+        return
+
+    raise RuntimeError(f"branch {branch} does not exist locally or on origin")
+
+
+def fast_forward(path: Path, branch: str) -> None:
+    if ref_exists(path, f"refs/remotes/origin/{branch}"):
+        git(path, "merge", "--ff-only", f"origin/{branch}", check=True)
+
+
+def sync_repo(workspace: Workspace, repo: Repo, fetch: bool) -> tuple[str, str]:
+    path = repo_path(workspace, repo)
+
+    if not path.exists():
+        workspace.repo_root.mkdir(parents=True, exist_ok=True)
+        result = subprocess.run(
+            ["git", "clone", "--branch", repo.branch, repo.url, str(path)],
+            check=False,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if result.returncode != 0:
+            return "failed", result.stderr.strip() or result.stdout.strip()
+        return "cloned", repo.branch
+
+    if not is_git_worktree(path):
+        return "failed", "path exists but is not a Git worktree"
+
+    actual_remote = remote_url(path)
+    if actual_remote != repo.url:
+        return "failed", f"origin is {actual_remote}, expected {repo.url}"
+
+    if fetch:
+        git(path, "fetch", "--prune", "origin", check=True)
+
+    if is_dirty(path):
+        return "skipped", "dirty working tree"
+
+    checkout_branch(path, repo.branch)
+    fast_forward(path, repo.branch)
+    return "synced", remote_state(path, repo.branch)
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    workspace = load_workspace()
+    failures = 0
+    rows = [["repo", "result", "detail"]]
+
+    for repo in select_repos(workspace, args.repositories, args.category):
+        try:
+            result, detail = sync_repo(workspace, repo, fetch=not args.no_fetch)
+        except RuntimeError as error:
+            result, detail = "failed", str(error)
+
+        if result in {"failed", "skipped"}:
+            failures += 1
+        rows.append([repo.name, result, detail])
+
+    table(rows)
+    return 1 if failures else 0
+
+
+def cmd_branch(args: argparse.Namespace) -> int:
+    workspace = load_workspace()
+
+    if not BRANCH_PATTERN.fullmatch(args.branch) or git(
+        workspace.root, "check-ref-format", "--branch", args.branch
+    ).returncode != 0:
+        raise SystemExit(
+            "branch must match fix/short-description or "
+            "feature/short-description"
+        )
+
+    if args.all and args.repositories:
+        raise SystemExit("branch cannot combine --all with repository names")
+
+    if not args.all and not args.repositories and not args.category:
+        raise SystemExit("branch requires repository names, --category, or --all")
+
+    selectors = [] if args.all else args.repositories
+    repos = select_repos(workspace, selectors, args.category)
+    failures = 0
+    rows = [["repo", "result", "detail"]]
+
+    for repo in repos:
+        path = repo_path(workspace, repo)
+        base = args.base or repo.branch
+
+        if not is_git_worktree(path):
+            failures += 1
+            rows.append([repo.name, "failed", "missing Git worktree"])
+            continue
+
+        if is_dirty(path):
+            failures += 1
+            rows.append([repo.name, "skipped", "dirty working tree"])
+            continue
+
+        try:
+            if remote_url(path) != repo.url:
+                raise RuntimeError("origin does not match the manifest")
+            git(path, "fetch", "--prune", "origin", check=True)
+            task_ref = f"refs/remotes/origin/{args.branch}"
+            if ref_exists(path, f"refs/heads/{args.branch}"):
+                git(path, "switch", args.branch, check=True)
+                if ref_exists(path, task_ref):
+                    git(path, "branch", "--set-upstream-to", f"origin/{args.branch}", check=True)
+                elif git(path, "rev-parse", "--verify", "@{u}").returncode == 0:
+                    git(path, "branch", "--unset-upstream", check=True)
+                rows.append([repo.name, "checked-out", args.branch])
+            else:
+                if ref_exists(path, task_ref):
+                    git(path, "switch", "-c", args.branch, "--track", f"origin/{args.branch}", check=True)
+                else:
+                    base_ref = f"refs/remotes/origin/{base}"
+                    if not ref_exists(path, base_ref):
+                        raise RuntimeError(f"base branch {base} does not exist on origin")
+                    git(path, "switch", "-c", args.branch, "--no-track", base_ref, check=True)
+                rows.append([repo.name, "created", args.branch])
+        except RuntimeError as error:
+            failures += 1
+            rows.append([repo.name, "failed", str(error)])
+
+    table(rows)
+    return 1 if failures else 0
+
+
+def split_foreach_args(values: list[str]) -> tuple[list[str], list[str]]:
+    if "--" not in values:
+        raise SystemExit("foreach usage: gbf-workspace foreach [repo ...] -- command [args ...]")
+    separator = values.index("--")
+    return values[:separator], values[separator + 1 :]
+
+
+def cmd_foreach(args: argparse.Namespace) -> int:
+    workspace = load_workspace()
+    selectors, command = split_foreach_args(args.values)
+    if not command:
+        raise SystemExit("foreach requires a command after --")
+
+    failures = 0
+    for repo in select_repos(workspace, selectors, args.category):
+        path = repo_path(workspace, repo)
+        if not is_git_worktree(path):
+            print(f"==> {repo.name}: missing Git worktree", file=sys.stderr)
+            failures += 1
+            continue
+
+        print(f"==> {repo.name}", flush=True)
+        result = subprocess.run(command, cwd=path, check=False)
+        if result.returncode != 0:
+            failures += 1
+
+    return 1 if failures else 0
+
+
+def cmd_grep(args: argparse.Namespace) -> int:
+    workspace = load_workspace()
+    repos = select_repos(workspace, args.repositories, args.category)
+    paths = [
+        str(repo_path(workspace, repo).relative_to(workspace.root))
+        for repo in repos
+        if is_git_worktree(repo_path(workspace, repo))
+    ]
+
+    if not paths:
+        return 1
+
+    rg = shutil.which("rg")
+    if rg:
+        command = [rg, "--line-number", "--heading", "--color", "auto", "--", args.pattern, *paths]
+    else:
+        command = ["grep", "-RIn", "--exclude-dir=.git", "--", args.pattern, *paths]
+
+    return run(command, cwd=workspace.root)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="gbf-workspace", description="Manage the Open GBF workspace.")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    list_parser = subparsers.add_parser("list", help="List repositories from the workspace manifest.")
+    list_parser.add_argument("--category", action="append", help="Limit output to one category. Can be repeated.")
+    list_parser.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+    list_parser.add_argument("repositories", nargs="*", help="Repository names to include.")
+    list_parser.set_defaults(func=cmd_list)
+
+    status_parser = subparsers.add_parser("status", help="Show branch, cleanliness, and upstream state.")
+    status_parser.add_argument("--category", action="append", help="Limit output to one category. Can be repeated.")
+    status_parser.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+    status_parser.add_argument("repositories", nargs="*", help="Repository names to include.")
+    status_parser.set_defaults(func=cmd_status)
+
+    sync_parser = subparsers.add_parser("sync", help="Clone missing repos and fast-forward clean worktrees.")
+    sync_parser.add_argument("--category", action="append", help="Limit sync to one category. Can be repeated.")
+    sync_parser.add_argument("--no-fetch", action="store_true", help="Skip git fetch before fast-forward checks.")
+    sync_parser.add_argument("repositories", nargs="*", help="Repository names to sync.")
+    sync_parser.set_defaults(func=cmd_sync)
+
+    branch_parser = subparsers.add_parser("branch", help="Create or check out a local task branch.")
+    branch_parser.add_argument("--all", action="store_true", help="Apply to all repositories.")
+    branch_parser.add_argument("--category", action="append", help="Apply to one category. Can be repeated.")
+    branch_parser.add_argument("--from", dest="base", help="Remote base branch for new task branches.")
+    branch_parser.add_argument("branch", help="Branch name, for example fix/short-description.")
+    branch_parser.add_argument("repositories", nargs="*", help="Repository names to branch.")
+    branch_parser.set_defaults(func=cmd_branch)
+
+    foreach_parser = subparsers.add_parser("foreach", help="Run a command in selected repositories.")
+    foreach_parser.add_argument("--category", action="append", help="Run only in one category. Can be repeated.")
+    foreach_parser.add_argument("values", nargs=argparse.REMAINDER, help="[repo ...] -- command [args ...]")
+    foreach_parser.set_defaults(func=cmd_foreach)
+
+    grep_parser = subparsers.add_parser("grep", help="Search across selected repositories.")
+    grep_parser.add_argument("--category", action="append", help="Search only in one category. Can be repeated.")
+    grep_parser.add_argument("pattern", help="Pattern to pass to rg, or grep when rg is unavailable.")
+    grep_parser.add_argument("repositories", nargs="*", help="Repository names to search.")
+    grep_parser.set_defaults(func=cmd_grep)
+
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        return args.func(args)
+    except (OSError, KeyError, tomllib.TOMLDecodeError) as error:
+        parser.exit(1, f"error: {error}\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
