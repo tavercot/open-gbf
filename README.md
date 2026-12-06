@@ -42,10 +42,10 @@ Open this workspace in your coding agent. If it needs file paths, point it to [A
 
 ### Start from a new idea
 
-1. Use `grill-with-docs` to clarify the idea in the context of the repository. Use `grill-me` if you are planning outside a repository.
+1. Use [`grill-with-docs`](.agents/skills/grill-with-docs/SKILL.md) to clarify the idea in the context of the repository. Use [`grill-me`](.agents/skills/grill-me/SKILL.md) if you are planning outside a repository.
 2. Use [`to-design`](.agents/skills/to-design/SKILL.md) if you need to settle module boundaries or interfaces. If you need to see the behavior or UI to make a decision, build a small prototype first.
-3. If you can build the feature in one session, continue with `implement`. If it needs several tickets or sessions, use [`to-spec`](.agents/skills/to-spec/SKILL.md) to publish the agreed scope and behavior, then [`to-tickets`](.agents/skills/to-tickets/SKILL.md) to split the work and record which tickets depend on others.
-4. For a multi-ticket feature, keep the discussion, spec, and ticket creation in the same session. Then use `implement` in a fresh session for each ticket. Give it the ticket and the spec, and start with tickets whose dependencies are complete.
+3. If you can build the feature in one session, continue with [`implement`](.agents/skills/implement/SKILL.md). If it needs several tickets or sessions, use [`to-spec`](.agents/skills/to-spec/SKILL.md) to publish the agreed scope and behavior, then [`to-tickets`](.agents/skills/to-tickets/SKILL.md) to split the work and record which tickets depend on others.
+4. For a multi-ticket feature, keep the discussion, spec, and ticket creation in the same session. Then use [`implement`](.agents/skills/implement/SKILL.md) in a fresh session for each ticket. Give it the ticket and the spec, and start with tickets whose dependencies are complete.
 
 This follows [Matt Pocock’s workflow guide](https://github.com/mattpocock/skills/blob/main/skills/engineering/ask-matt/SKILL.md#the-main-flow-idea--ship) and uses the skills available in this repository.
 
