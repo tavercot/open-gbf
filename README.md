@@ -32,7 +32,7 @@ python3 bin/gbf-workspace list
 
 ## Choose a workflow
 
-[AGENTS.md](AGENTS.md) describes the workspace layout, branch workflow, and GitHub permissions. Reusable skills live in [`.agents/skills/`](.agents/skills/). Open the workspace in an agent that supports these files, or point the agent to the guide and the relevant skill.
+Open this workspace in your coding agent. If it needs file paths, point it to [AGENTS.md](AGENTS.md) for project rules and [`.agents/skills/`](.agents/skills/) for the workflows below.
 
 ### Start from an existing ticket
 
