@@ -1,0 +1,9 @@
+version = 1
+root = "repositories"
+default_branch = "main"
+
+[[repositories]]
+name = "veru"
+url = "git@github.com:xandr0x/veru.git"
+category = "tool"
+description = "Golang-based CLI for automated semantic versioning based on Git tags and conventional commits."

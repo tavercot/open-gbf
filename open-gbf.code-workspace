@@ -1,0 +1,60 @@
+{
+  "folders": [
+    {
+      "name": "open-gbf",
+      "path": "."
+    },
+    {
+      "name": "veru",
+      "path": "repositories/veru"
+    }
+  ],
+  "settings": {
+    "files.exclude": {
+      "repositories": true
+    },
+    "files.watcherExclude": {
+      "**/.git/objects/**": true,
+      "**/.git/subtree-cache/**": true,
+      "**/node_modules/**": true,
+      "**/dist/**": true,
+      "**/build/**": true,
+      "**/vendor/**": true,
+      "**/.terraform/**": true,
+      "**/.venv/**": true,
+      "**/__pycache__/**": true
+    },
+    "search.exclude": {
+      "repositories": true,
+      "**/node_modules": true,
+      "**/dist": true,
+      "**/build": true,
+      "**/vendor": true,
+      "**/.terraform": true,
+      "**/.venv": true,
+      "**/__pycache__": true
+    },
+    "gopls": {
+      "directoryFilters": [
+        "-repositories",
+        "-node_modules",
+        "-dist",
+        "-build",
+        "-vendor",
+        "-.terraform",
+        "-.venv"
+      ]
+    }
+  },
+  "extensions": {
+    "recommendations": [
+      "golang.go",
+      "ms-python.python",
+      "redhat.vscode-yaml",
+      "hashicorp.terraform",
+      "ms-kubernetes-tools.vscode-kubernetes-tools",
+      "timonwong.shellcheck",
+      "DavidAnson.vscode-markdownlint"
+    ]
+  }
+}
