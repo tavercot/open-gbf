@@ -73,3 +73,9 @@ codex
 ```
 
 If Codex connects to an app server that was already running, restart that server with the token in its environment. In the Codex CLI, run `/mcp` to check that GitHub lists its tools.
+
+## References
+
+- [Matt Pocock’s skills](https://github.com/mattpocock/skills/tree/main)
+- [Official Cursor plugins](https://github.com/cursor/plugins)
+- [Cursor pstack plugin](https://github.com/cursor/plugins/tree/main/pstack)
